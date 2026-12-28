@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{info, warn};
@@ -28,12 +28,17 @@ pub struct BufferedEvent {
 }
 
 const EVENT_BUFFER_MAX: usize = 300;
+/// Délai d'attente d'un ack (raccourci en test pour ne pas attendre 30 s).
+const ACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 50 } else { 30_000 });
 const EVENT_ARGS_MAX_CHARS: usize = 60_000;
 const IGNORED_EVENTS: [&str; 3] = ["userActivity", "getUserActivity", "time"];
 
 struct Shared {
     connected: AtomicBool,
     ack_seq: AtomicU64,
+    /// Nombre d'acks reçus : distingue une socket muette d'une demande lente.
+    acks_received: AtomicU64,
     event_seq: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Vec<Value>>>>,
     events: Mutex<std::collections::VecDeque<BufferedEvent>>,
@@ -48,6 +53,9 @@ struct Shared {
     session_id: Mutex<Option<String>>,
     credentials: Vec<Credential>,
     active_index: std::sync::atomic::AtomicUsize,
+    /// Demande de reconnexion : un ack n'est jamais revenu alors que la socket
+    /// paraît vivante (ping et broadcasts passent toujours, #21).
+    reset: Notify,
 }
 
 #[derive(Clone)]
@@ -153,25 +161,35 @@ impl FoundryHandle {
             .map_err(|_| anyhow!("connexion socket fermée"))
     }
 
-    /// Émission avec ack (timeout 30 s).
+    /// Émission avec ack (timeout 30 s). Si AUCUN ack n'est revenu pendant
+    /// l'attente, la socket est tenue pour morte et tombe : l'appel suivant
+    /// repart sur une connexion neuve. Si d'autres acks passent, la demande est
+    /// seulement lente (dump d'un gros monde) et la socket reste. Pas de
+    /// réessai automatique, une écriture rejouée ferait un doublon.
     pub async fn emit_with_ack(&self, event: &str, args: &[Value]) -> Result<Vec<Value>> {
         if !self.is_connected() {
             bail!("Not connected to Foundry server");
         }
         let id = self.shared.ack_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
+        let acks_before = self.shared.acks_received.load(Ordering::SeqCst);
         self.shared.pending.lock().await.insert(id, tx);
         self.shared
             .outgoing
             .send(build_emit(event, args, Some(id)))
             .await
             .map_err(|_| anyhow!("connexion socket fermée"))?;
-        match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+        match tokio::time::timeout(ACK_TIMEOUT, rx).await {
             Ok(Ok(payload)) => Ok(payload),
             Ok(Err(_)) => bail!("ack {event} abandonné (reconnexion ?)"),
             Err(_) => {
                 self.shared.pending.lock().await.remove(&id);
-                bail!("timeout (30 s) en attendant l'ack de {event}")
+                let silent = self.shared.acks_received.load(Ordering::SeqCst) == acks_before;
+                if silent && self.is_connected() {
+                    self.shared.reset.notify_one();
+                    bail!("timeout ({ACK_TIMEOUT:?}) en attendant l'ack de {event} : reconnexion");
+                }
+                bail!("timeout ({ACK_TIMEOUT:?}) en attendant l'ack de {event}")
             }
         }
     }
@@ -527,23 +545,7 @@ impl FoundryHandle {
 /// Lance le client : rend le handle immédiatement, la connexion (et la
 /// reconnexion infinie à backoff) vit dans une tâche de fond.
 pub fn spawn(credentials: Vec<Credential>) -> FoundryHandle {
-    let (out_tx, out_rx) = mpsc::channel::<String>(256);
-    let (event_tx, _) = broadcast::channel(256);
-    let shared = Arc::new(Shared {
-        connected: AtomicBool::new(false),
-        ack_seq: AtomicU64::new(1),
-        event_seq: AtomicU64::new(0),
-        pending: Mutex::new(HashMap::new()),
-        events: Mutex::new(std::collections::VecDeque::new()),
-        outgoing: out_tx,
-        event_tx,
-        generation: Mutex::new(None),
-        world_id: Mutex::new(None),
-        user_id: Mutex::new(None),
-        session_id: Mutex::new(None),
-        credentials,
-        active_index: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let (shared, out_rx) = new_shared(credentials);
     let http = reqwest::Client::builder()
         .user_agent("foundry-mcp-gateway")
         .build()
@@ -556,18 +558,41 @@ pub fn spawn(credentials: Vec<Credential>) -> FoundryHandle {
     handle
 }
 
+fn new_shared(credentials: Vec<Credential>) -> (Arc<Shared>, mpsc::Receiver<String>) {
+    let (out_tx, out_rx) = mpsc::channel::<String>(256);
+    let (event_tx, _) = broadcast::channel(256);
+    let shared = Arc::new(Shared {
+        connected: AtomicBool::new(false),
+        ack_seq: AtomicU64::new(1),
+        acks_received: AtomicU64::new(0),
+        event_seq: AtomicU64::new(0),
+        pending: Mutex::new(HashMap::new()),
+        events: Mutex::new(std::collections::VecDeque::new()),
+        outgoing: out_tx,
+        event_tx,
+        generation: Mutex::new(None),
+        world_id: Mutex::new(None),
+        user_id: Mutex::new(None),
+        session_id: Mutex::new(None),
+        credentials,
+        active_index: std::sync::atomic::AtomicUsize::new(0),
+        reset: Notify::new(),
+    });
+    (shared, out_rx)
+}
+
 async fn run_loop(shared: Arc<Shared>, http: reqwest::Client, mut out_rx: mpsc::Receiver<String>) {
     let mut delay = std::time::Duration::from_secs(5);
     loop {
-        match connect_once(&shared, &http, &mut out_rx).await {
-            Ok(()) => {
-                // connexion terminée proprement (coupure) : repartir vite
-                delay = std::time::Duration::from_secs(5);
-            }
+        // Ok = coupure décidée ici (socket muette) : reconnexion immédiate.
+        // Pas de boucle folle, chaque coupure demande d'abord un ack perdu.
+        let failed = match connect_once(&shared, &http, &mut out_rx).await {
+            Ok(()) => false,
             Err(e) => {
                 warn!("connexion Foundry échouée : {e:#} — nouvel essai dans {delay:?}");
+                true
             }
-        }
+        };
         shared.connected.store(false, Ordering::SeqCst);
         // abandonner les acks en attente (les requêtes échouent explicitement)
         shared.pending.lock().await.clear();
@@ -583,8 +608,12 @@ async fn run_loop(shared: Arc<Shared>, http: reqwest::Client, mut out_rx: mpsc::
         if dropped > 0 {
             warn!(dropped, "trames sortantes abandonnées à la reconnexion");
         }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(std::time::Duration::from_secs(60));
+        if failed {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(60));
+        } else {
+            delay = std::time::Duration::from_secs(5);
+        }
     }
 }
 
@@ -622,11 +651,30 @@ async fn connect_once(
     let (ws, _) = tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false)
         .await
         .context("connexion WebSocket")?;
-    let (mut sink, mut stream) = ws.split();
     info!("WebSocket établi, attente du handshake…");
+    // Une demande de coupure visant la connexion précédente (deux acks perdus
+    // en même temps) ne doit pas faire tomber celle-ci.
+    shared.reset.notified().now_or_never();
+    serve(shared, ws, out_rx).await
+}
 
+/// Fait vivre une socket ouverte jusqu'à sa coupure. `Ok` = coupure demandée
+/// par `reset`, `Err` = tout le reste.
+async fn serve<S>(
+    shared: &Arc<Shared>,
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    out_rx: &mut mpsc::Receiver<String>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut sink, mut stream) = ws.split();
     loop {
         tokio::select! {
+            _ = shared.reset.notified() => {
+                warn!("ack sans réponse sur une socket encore ouverte : reconnexion");
+                return Ok(());
+            }
             Some(frame) = out_rx.recv() => {
                 sink.send(Message::Text(frame.into())).await.context("envoi WS")?;
             }
@@ -660,6 +708,7 @@ async fn connect_once(
                         }
                     }
                     Frame::Ack(id, payload) => {
+                        shared.acks_received.fetch_add(1, Ordering::SeqCst);
                         if let Some(tx) = shared.pending.lock().await.remove(&id) {
                             let _ = tx.send(payload);
                         }
@@ -753,8 +802,56 @@ fn add_default_level(scene: &mut serde_json::Map<String, Value>) {
 
 #[cfg(test)]
 mod tests {
-    use super::add_default_level;
-    use serde_json::{Value, json};
+    use super::*;
+
+    #[tokio::test]
+    async fn ack_sans_reponse_demande_la_reconnexion() {
+        // socket « à moitié morte » : connectée, mais personne ne répond (#21)
+        let (shared, _out_rx) = new_shared(vec![]);
+        shared.connected.store(true, Ordering::SeqCst);
+        let handle = FoundryHandle {
+            shared: shared.clone(),
+            http: reqwest::Client::new(),
+        };
+        assert!(handle.emit_with_ack("modifyDocument", &[]).await.is_err());
+        assert!(shared.pending.lock().await.is_empty());
+        // la demande de reconnexion attend la boucle de connexion
+        assert!(shared.reset.notified().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn demande_lente_ne_coupe_pas_la_socket() {
+        // un autre ack arrive pendant l'attente : la socket vit, on la garde
+        let (shared, _out_rx) = new_shared(vec![]);
+        shared.connected.store(true, Ordering::SeqCst);
+        let handle = FoundryHandle {
+            shared: shared.clone(),
+            http: reqwest::Client::new(),
+        };
+        let (slow, ()) = tokio::join!(handle.emit_with_ack("world", &[]), async {
+            shared.acks_received.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(slow.is_err());
+        assert!(shared.reset.notified().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn la_socket_tombe_sur_demande_de_reconnexion() {
+        // faux Foundry : accepte le WebSocket puis ne dit plus rien
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            std::future::pending::<()>().await
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let (shared, mut out_rx) = new_shared(vec![]);
+        shared.reset.notify_one();
+        let served = serve(&shared, ws, &mut out_rx);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), served).await;
+        assert!(done.expect("socket toujours ouverte").is_ok());
+    }
 
     fn scene(v: Value) -> serde_json::Map<String, Value> {
         v.as_object().cloned().unwrap()
