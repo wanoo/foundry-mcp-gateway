@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 **Response shapes** — the contract documented in
 [docs/integrators.md](docs/integrators.md) — only change on a **major** version.
 
+## [Unreleased]
+
+### Fixed
+
+- **Login on Foundry 14.371.** `POST /join` now issues a new session cookie, and
+  the previous one is no longer bound to a user: the gateway kept the old one and
+  looped on « binding refusé ». It now uses the renewed session (#28).
+
 ## [1.8.1] — 2026-11-08
 
 *Security fixes from an audit of 1.8.0. No new tool, no protocol change: works
