@@ -28,7 +28,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use biscuit_auth::builder::{Algorithm, AuthorizerBuilder, Term};
-use biscuit_auth::{Biscuit, KeyPair, PrivateKey, PublicKey};
+use biscuit_auth::{Biscuit, PrivateKey, PublicKey};
 use std::collections::HashMap;
 
 /// Durée de vie par défaut d'un jeton frappé par `--mint-token`.
@@ -60,9 +60,7 @@ impl McpAuth {
         if let Ok(sk) = std::env::var("MCP_ROOT_PRIVATE_KEY")
             && !sk.trim().is_empty()
         {
-            return Ok(Self(Box::new(
-                KeyPair::from(&parse_private(sk.trim())?).public(),
-            )));
+            return Ok(Self(Box::new(parse_private(sk.trim())?.public())));
         }
         bail!(
             "no MCP authentication configured. Generate a key pair with --generate-mcp-key, \
@@ -161,11 +159,8 @@ fn parse_private(hex_key: &str) -> Result<PrivateKey> {
 
 /// Une paire de clés racine, pour `--generate-mcp-key`.
 pub fn generate_root() -> (String, String) {
-    let kp = KeyPair::new();
-    (
-        kp.private().to_bytes_hex().to_string(),
-        kp.public().to_bytes_hex(),
-    )
+    let sk = PrivateKey::new();
+    (sk.to_bytes_hex(), sk.public().to_bytes_hex())
 }
 
 /// Frappe un jeton client. `label` sert uniquement à s'y retrouver plus tard.
@@ -179,7 +174,7 @@ pub fn mint_token(
     ttl_days: i64,
     now_unix: i64,
 ) -> Result<(String, String)> {
-    let kp = KeyPair::from(&parse_private(private_hex)?);
+    let sk = parse_private(private_hex)?;
     let expiry = now_unix + ttl_days * 86_400;
 
     let mut builder = Biscuit::builder()
@@ -204,7 +199,7 @@ pub fn mint_token(
             .context("adding the read-only restriction")?;
     }
 
-    let biscuit = builder.build(&kp).context("signing the token")?;
+    let biscuit = builder.build(&sk).context("signing the token")?;
     let revocation = biscuit
         .revocation_identifiers()
         .last()
@@ -235,6 +230,26 @@ mod tests {
 
     fn auth(public_hex: &str) -> McpAuth {
         McpAuth(Box::new(parse_public(public_hex).unwrap()))
+    }
+
+    /// Les jetons déjà distribués doivent survivre à une montée de biscuit-auth :
+    /// ceux-ci ont été frappés par la 1.8.1 (biscuit-auth 6), valables jusqu'en 2126.
+    #[test]
+    fn jetons_frappes_par_biscuit_6_toujours_acceptes() {
+        let pk = "b8f33aaa1a8c2a17a8df19a0bb348bff94773f4ed69dfaf04fd7804fa826c2f4";
+        let full = "EtcBCm0KB2dhdGV3YXkKC2ZvdW5kcnktbWNwCgVsYWJlbAoHdjYtZnVsbAoBdBgDIgoKCAiACBIDGIEIIgoKCAiCCBIDGIMIMigKJgoCCBsSBwgFEgMIhAgaFwoFCgMIhAgKCAoGIL2Ur7kSCgQaAggAEiQIABIgvaurD60tJMFLDEdHUo4j6QCu4eV2F5cvL8y770mZxgIaQNQLJcKEVPIcm65z8KWXvhciqdBjTjlMC0509xRf5vmd1OusGB-v7_j3U-mIwEzGvHcCi-abCNid3kU9fJwM9Q4iIgogWckrET7XJcVsjOwSSSXxbUffgvMswjSHIY23dBgdScY=";
+        let ro = "EuUBCnsKB2dhdGV3YXkKC2ZvdW5kcnktbWNwCgVsYWJlbAoFdjYtcm8KAXQYAyIKCggIgAgSAxiBCCIKCggIgggSAxiDCDIoCiYKAggbEgcIBRIDCIQIGhcKBQoDCIQICggKBiC9lK-5EgoEGgIIADIOCgwKAggbEgYIAxICGAASJAgAEiAUjALZZ2SZI2_G_2_PyMHQG4ryu1dYiV8qQsa88UY4uxpAl785nzFP5QXjpNQyo4NQ91xHo_35o2qsg9ohzW2-5Xrpt5buDit-wA2Us4hRN-J1sxkhi6MNnY7mi5kAj_duACIiCiBTgnLRBOnoWe2uSbNAZjlEtdTutvj-Dkv9pruHoTZXfg==";
+        assert_eq!(auth(pk).verify(full).unwrap(), Scope::Full);
+        assert_eq!(auth(pk).verify(ro).unwrap(), Scope::ReadOnly);
+        // l'id de révocation ne change pas non plus : MCP_REVOKED_TOKENS reste valable
+        let ids = Biscuit::from_base64(full, parse_public(pk).unwrap())
+            .unwrap()
+            .revocation_identifiers();
+        assert_eq!(
+            hex::encode(ids.last().unwrap()),
+            "d40b25c28454f21c9bae73f0a597be1722a9d0634e394c0b4e74f7145fe6f99d\
+             d4ebac181fafeff8f753e988c04cc6bc77028be69b08d89dde453d7c9c0cf50e"
+        );
     }
 
     #[test]
