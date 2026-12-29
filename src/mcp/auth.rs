@@ -252,6 +252,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn health_repond_sans_jeton() {
+        // La sonde du conteneur n'a pas de jeton : /health répondait 404 depuis
+        // la 1.6.0, et l'image restait « unhealthy ».
+        let (_, pk) = root();
+        let state = crate::mcp::McpState::new(crate::foundry::client::spawn(vec![]), vec![]);
+        let app = crate::mcp::http::router(state, auth(&pk));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let status = async |path: &str| {
+            let resp = reqwest::get(format!("{base}{path}")).await.unwrap();
+            resp.status().as_u16()
+        };
+        assert_eq!(status("/health").await, 200);
+        // le reste demeure fermé sans jeton valide
+        assert_eq!(status("/mcp-pas-un-jeton").await, 404);
+        assert_eq!(status("/autre").await, 404);
+    }
+
     #[test]
     fn jeton_valide_accepte() {
         let (sk, pk) = root();

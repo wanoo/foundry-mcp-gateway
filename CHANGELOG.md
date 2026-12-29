@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 **Response shapes** — the contract documented in
 [docs/integrators.md](docs/integrators.md) — only change on a **major** version.
 
-## [Unreleased]
+## [1.8.2] — 2026-12-29
+
+*Two connection fixes and a dependency clean-up. No new tool, no protocol
+change: works with companion 1.8.0 and 1.8.1, and with the tokens you already
+handed out.*
 
 ### Security
 
@@ -16,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   which drops the affected `curve25519-dalek` 4 and `crypto-bigint` 0.5: the
   audit has no exception left. Tokens minted by earlier versions and their
   revocation ids stay valid.
+- Source builds need **Rust 1.88**. 1.8.1 announced 1.87 but its locked `time`
+  already required 1.88; the declared minimum now matches.
 
 ### Fixed
 
@@ -27,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   restarted. When a call times out and no ack at all came back meanwhile, the
   gateway now drops the socket and reconnects at once. A merely slow request
   (other acks still flowing) keeps its connection (#21).
+- **`/health` answers again.** Since 1.6.0 the token check also covered the
+  probe, so it returned 404 and the Docker image stayed « unhealthy ». The
+  probe needs no token; every other path still does.
 
 ## [1.8.1] — 2026-11-08
 
