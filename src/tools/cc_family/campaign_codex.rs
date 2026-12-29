@@ -2160,10 +2160,10 @@ pub async fn run(state: &McpState, name: &str, args: &Value) -> Result<Value> {
                     if let Some(q) = args.get("quantity").and_then(Value::as_f64) {
                         row["quantity"] = json!(q.max(0.0).floor() as i64);
                     }
-                    if let Some(p) = args.get("custom_price") {
-                        if p.is_null() || p.is_number() {
-                            row["customPrice"] = p.clone();
-                        }
+                    if let Some(p) = args.get("custom_price")
+                        && (p.is_null() || p.is_number())
+                    {
+                        row["customPrice"] = p.clone();
                     }
                     if let Some(b) = args.get("infinite").and_then(Value::as_bool) {
                         row["infinite"] = json!(b);
