@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- **Dependencies with advisories updated.** `serde_json`, `cookie`, `quinn-udp`
+  and `url` move to their patched versions. `biscuit-auth` goes from 6 to 7,
+  which drops the affected `curve25519-dalek` 4 and `crypto-bigint` 0.5: the
+  audit has no exception left. Tokens minted by earlier versions and their
+  revocation ids stay valid.
+
 ### Fixed
 
 - **Login on Foundry 14.371.** `POST /join` now issues a new session cookie, and
