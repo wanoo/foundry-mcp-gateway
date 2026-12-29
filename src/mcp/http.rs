@@ -27,12 +27,14 @@ const SESSION_HEADER: &str = "mcp-session-id";
 /// (journaux de proxy, historique de navigateur).
 pub fn router(state: McpState, auth: McpAuth) -> Router {
     Router::new()
-        .route("/health", get(|| async { "ok" }))
         .route(
             "/{token_path}",
             get(sse_handler).post(post_handler).delete(delete_handler),
         )
         .layer(axum::middleware::from_fn_with_state(auth, authenticate))
+        // APRÈS le layer : la sonde (HEALTHCHECK Docker) n'a pas de jeton, et
+        // un layer ne couvre que les routes déclarées avant lui.
+        .route("/health", get(|| async { "ok" }))
         .with_state(state)
 }
 
