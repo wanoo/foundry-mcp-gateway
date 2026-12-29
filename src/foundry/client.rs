@@ -603,7 +603,7 @@ async fn connect_once(
     info!(hostname = %cred.hostname, ?generation, "connexion Foundry…");
 
     let session = auth::get_session(http, &cred.hostname).await?;
-    auth::authenticate(http, &cred.hostname, &session, cred).await?;
+    let session = auth::authenticate(http, &cred.hostname, &session, cred).await?;
     *shared.session_id.lock().await = Some(session.clone());
 
     let (url, cookie) = auth::socket_url_and_cookie(&cred.hostname, &session, generation);

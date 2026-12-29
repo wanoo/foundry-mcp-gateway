@@ -73,20 +73,24 @@ pub async fn detect_generation(http: &reqwest::Client, hostname: &str) -> Option
     version.split('.').next()?.parse().ok()
 }
 
+/// Id de session posé par un `Set-Cookie: session=…`, s'il y en a un.
+fn session_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|c| c.to_str().ok()?.strip_prefix("session=")?.split(';').next())
+        .find(|sid| !sid.is_empty())
+        .map(str::to_string)
+}
+
 /// GET /join : récupère (ou génère) l'id de session depuis le cookie.
 pub async fn get_session(http: &reqwest::Client, hostname: &str) -> Result<String> {
     let (host, base) = split_host(hostname);
     let (http_s, _) = schemes(hostname);
     let url = format!("{http_s}://{host}{base}/join");
     let resp = http.get(&url).send().await.context("GET /join")?;
-    for cookie in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-        let raw = cookie.to_str().unwrap_or_default();
-        if let Some(rest) = raw.strip_prefix("session=")
-            && let Some(sid) = rest.split(';').next()
-            && !sid.is_empty()
-        {
-            return Ok(sid.to_string());
-        }
+    if let Some(sid) = session_cookie(resp.headers()) {
+        return Ok(sid);
     }
     // pas de cookie : session aléatoire 24 hex, comme le client TS
     let sid: String = (0..24)
@@ -107,13 +111,15 @@ fn join_payload(cred: &Credential) -> Value {
     })
 }
 
-/// POST /join : authentifie la session sur le compte donné.
+/// POST /join : authentifie la session sur le compte donné et renvoie l'id de
+/// session à utiliser ensuite. v14 build 371 en délivre un nouveau au login :
+/// l'ancien n'est plus lié à aucun utilisateur.
 pub async fn authenticate(
     http: &reqwest::Client,
     hostname: &str,
     session_id: &str,
     cred: &Credential,
-) -> Result<()> {
+) -> Result<String> {
     let (host, base) = split_host(hostname);
     let (http_s, _) = schemes(hostname);
     let url = format!("{http_s}://{host}{base}/join");
@@ -127,12 +133,13 @@ pub async fn authenticate(
         .await
         .context("POST /join")?;
     let status = resp.status();
+    let renewed = session_cookie(resp.headers());
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     let ok = status.is_success() && body.get("status").and_then(Value::as_str) == Some("success");
     if !ok {
         bail!("authentification refusée ({status}) : {body}");
     }
-    Ok(())
+    Ok(renewed.unwrap_or_else(|| session_id.to_string()))
 }
 
 /// URL WebSocket selon la génération : v13 = session en query, v14 = cookie,
@@ -164,6 +171,47 @@ pub fn socket_url_and_cookie(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Faux Foundry : répond à un seul POST /join avec les en-têtes donnés.
+    async fn login_against(extra_headers: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let body = r#"{"status":"success"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.ends_with(b"}") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "requête incomplète");
+                request.extend_from_slice(&buf[..n]);
+            }
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let cred = Credential {
+            id: "t".into(),
+            hostname: host.clone(),
+            userid: "u1".into(),
+            password: "p".into(),
+        };
+        authenticate(&reqwest::Client::new(), &host, "ancienne", &cred)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_renouvelee_au_login() {
+        // v14 build 371 : nouvel id délivré par POST /join
+        let sid = login_against("set-cookie: session=nouvelle; Path=/; HttpOnly\r\n").await;
+        assert_eq!(sid, "nouvelle");
+        // builds précédents : pas de nouveau cookie, l'id initial reste valable
+        assert_eq!(login_against("").await, "ancienne");
+    }
 
     #[test]
     fn join_payload_v13_et_v14() {
