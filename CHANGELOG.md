@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Login on Foundry 14.371.** `POST /join` now issues a new session cookie, and
   the previous one is no longer bound to a user: the gateway kept the old one and
   looped on « binding refusé ». It now uses the renewed session (#28).
+- **Half-dead Foundry socket.** When an ack never came back while pings still
+  passed, every later call hit the same 30 s timeout until the gateway was
+  restarted. When a call times out and no ack at all came back meanwhile, the
+  gateway now drops the socket and reconnects at once. A merely slow request
+  (other acks still flowing) keeps its connection (#21).
 
 ## [1.8.1] — 2026-11-08
 
